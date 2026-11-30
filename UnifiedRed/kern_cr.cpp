@@ -5584,12 +5584,50 @@ static bool wrapPowerUpHW(void *that) {
 	return ok;
 }
 
+// Issue #4, 7jari's 963d4fc panic (Ventura 13.7.8, A9-9420e, 80 MB carve-out, 128 MB BAR0): powerUpHW 1 call 0 ok,
+// reserveNDRVSpace 1 call 0 ok. reserveNDRVSpace reserves the framebuffer and then a fixed 0xa000000 (160 MB, an
+// immediate: mov ecx, 0xa000000) after it; with 80 MB that can't fit, powerUpHW gives up before
+// setMemoryAllocationsEnabled(true) and the VM manager never gets its sDMA channel. On failure Apple's function frees
+// what it reserved, so retry with the immediate halved (down to 4 MB) until it fits. Machines where 160 MB fits
+// (every 512 MB Stoney so far) never see a retry. -crnondrvshrink keeps Apple's size.
+static uint8_t *ndrvSizeImm;  // the immediate inside reserveNDRVSpace, found at load
+static uint32_t ndrvSizeNow = 0xA000000, ndrvShrinks;
+
+static void ndrvFindImmediate(mach_vm_address_t func) {
+	if (!func)
+		return;
+	auto *p = reinterpret_cast<uint8_t *>(func);
+	uint8_t *hit = nullptr;
+	uint32_t hits = 0;
+	for (uint32_t i = 0; i + 5 <= 0x200; i++)
+		if (p[i] >= 0xB8 && p[i] <= 0xBF && p[i + 1] == 0 && p[i + 2] == 0 && p[i + 3] == 0 && p[i + 4] == 0x0A) {
+			hit = p + i + 1;
+			hits++;
+		}
+	ndrvSizeImm = hits == 1 ? hit : nullptr;
+	DBGLOG("cr", "ndrv: size immediate %s (%u matches)", ndrvSizeImm ? "found" : "not found", hits);
+}
+
+static bool ndrvSetSize(uint32_t size) {
+	if (!ndrvSizeImm || MachInfo::setKernelWriting(true, nullptr) != KERN_SUCCESS)
+		return false;
+	memcpy(ndrvSizeImm, &size, sizeof(size));
+	MachInfo::setKernelWriting(false, nullptr);
+	ndrvSizeNow = size;
+	return true;
+}
+
 static bool wrapReserveNDRV(void *that) {
 	bool ok = FunctionCast(wrapReserveNDRV, orgReserveNDRV)(that);
+	while (!ok && ndrvSizeNow > 0x400000 && !checkKernelArgument("-crnondrvshrink") && ndrvSetSize(ndrvSizeNow / 2)) {
+		ndrvShrinks++;
+		ok = FunctionCast(wrapReserveNDRV, orgReserveNDRV)(that);
+		traceNote("ndrv: retry with %x = %u ", ndrvSizeNow, ok);
+	}
 	reserveNDRVCalls++;
 	if (ok)
 		reserveNDRVOk++;
-	traceNote("accel.reserveNDRVSpace=%u ", ok);
+	traceNote("accel.reserveNDRVSpace=%u (size %x) ", ok, ndrvSizeNow);
 	return ok;
 }
 
@@ -5927,6 +5965,9 @@ void CRDriver::patchAccelerator(KernelPatcher &patcher, size_t index, mach_vm_ad
 		orgPowerUpHW, nullptr, 0, "accel powerUpHW");
 	route("__ZN37AMDRadeonX4000_AMDGraphicsAccelerator16reserveNDRVSpaceEv",
 		reinterpret_cast<mach_vm_address_t>(wrapReserveNDRV), orgReserveNDRV, nullptr, 0, "accel reserveNDRVSpace");
+	ndrvFindImmediate(patcher.solveSymbol(index, "__ZN37AMDRadeonX4000_AMDGraphicsAccelerator16reserveNDRVSpaceEv", slide,
+		size));
+	patcher.clearError();
 	route("__ZN26AMDRadeonX4000_AMDHWMemory15setVirtualSpaceEP18IOMemoryDescriptor",
 		reinterpret_cast<mach_vm_address_t>(wrapHwMemSetVirtualSpace), orgHwMemSetVirtualSpace, nullptr, 0,
 		"hwmemory setVirtualSpace");
@@ -15124,9 +15165,10 @@ void CRDriver::vmmPanic(void *vmm) {
 		*reinterpret_cast<void **>(v + 0x30), *reinterpret_cast<uint64_t *>(v + 0x48));
 	size_t used = strlen(reason);
 	snprintf(reason + used, sizeof(reason) - used, " Setup: powerUpHW %u calls %u ok (last @%llu ms), "
-		"reserveNDRVSpace %u calls %u ok, AMDHWMemory::setVirtualSpace %u calls (length %llx), "
-		"AMDHardware::setVirtualSpaceReady on %u (vmm %p); panic @%llu ms.", powerUpHWCalls, powerUpHWOk,
-		powerUpHWLastMs, reserveNDRVCalls, reserveNDRVOk, hwMemSetVSCalls, hwMemSetVSLength, hwSpaceReadyOn,
+		"reserveNDRVSpace %u calls %u ok (size %x, %u shrinks, immediate %s), AMDHWMemory::setVirtualSpace %u calls "
+		"(length %llx), AMDHardware::setVirtualSpaceReady on %u (vmm %p); panic @%llu ms.", powerUpHWCalls, powerUpHWOk,
+		powerUpHWLastMs, reserveNDRVCalls, reserveNDRVOk, ndrvSizeNow, ndrvShrinks, ndrvSizeImm ? "found" : "not found",
+		hwMemSetVSCalls, hwMemSetVSLength, hwSpaceReadyOn,
 		hwSpaceReadyVmm, uptimeMs());
 	// No disk log here: this runs in WindowServer's submission path with the accelerator's locks held.
 	panic("%s\n%s", reason, callback->composeReport(static_cast<uint32_t>(uptimeMs() / 1000), ""));
