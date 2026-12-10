@@ -1,6 +1,7 @@
 # UnifiedRed
 
-Graphics acceleration for AMD's pre-Ryzen APUs (Stoney Ridge, Carrizo, Bristol Ridge) on macOS hackintoshes.
+Graphics acceleration for AMD's pre-Ryzen APUs (Stoney Ridge, Carrizo, Bristol Ridge) on macOS hackintoshes, with
+the older GCN 2 APUs (Kaveri, Kabini, Mullins) in progress.
 
 UnifiedRed is a [Lilu](https://github.com/acidanthera/Lilu) plugin. It adapts Apple's own Polaris graphics drivers to
 these APUs, the same idea NootedRed uses for Vega iGPUs. macOS has never supported these chips, so without it you only
@@ -31,7 +32,20 @@ get the firmware framebuffer: no acceleration, no brightness, no external displa
 |---|---|---|
 | Stoney Ridge | A9-9410/9420/9425, A6-9220/9225, A4-9120, E2-9000/9010 | Works |
 | Carrizo / Bristol Ridge | A8-7680, A10-9600P, A12-9800, A10-8700P, FX-8800P | Works (fewer machines tested) |
-| Kaveri, Kabini, Mullins (GCN 2) | A8-7600, A6-7400K, A4-5000 | In progress: display only, no acceleration yet ([docs/OLDER_APUS.md](docs/OLDER_APUS.md)) |
+| Kaveri, Kabini, Mullins (GCN 2) | A8-7600, A6-7400K, A4-5000 | In progress: display works on Kaveri (see below) |
+
+### Older APUs (GCN 2): in progress
+
+Support for AMD's GCN 2 APUs (Kaveri, Kabini/Beema, Mullins) is being added to UnifiedRed, the same way: Apple's
+Polaris drivers adapted with Lilu, no OpenCore Legacy Patcher and no changes to macOS. Current macOS still ships AMD's
+init code, firmware and a shader compiler for these chips.
+
+- **Kaveri (A6-7400K desktop):** **the display works** on Monterey through Apple's Polaris display driver, with
+  UnifiedRed translating its DCE 11.2 register layout to Kaveri's DCE 8. Acceleration is next.
+- **Kabini / Mullins:** not booting macOS yet on the test laptops. The blocker is the CPU side (Jaguar/Puma cores),
+  not the GPU.
+
+Details, measurements and the plan are in [docs/OLDER_APUS.md](docs/OLDER_APUS.md).
 
 **Graphics memory:** the firmware must give the GPU (UMA frame buffer / carve-out) **at least 512 MB**, which is the
 usual default. Machines with less, such as the Acer Aspire 3 A314-41 with 80 MB, boot to a black screen for now
