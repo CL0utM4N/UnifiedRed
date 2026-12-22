@@ -5618,8 +5618,16 @@ static bool ndrvSetSize(uint32_t size) {
 }
 
 static bool wrapReserveNDRV(void *that) {
+	uint32_t reqMb = 0;
+	if (!checkKernelArgument("-crnondrvshrink") && PE_parse_boot_argn("crndrvmb", &reqMb, sizeof(reqMb)) && reqMb >= 1 && reqMb <= 160) {
+		uint32_t target = reqMb * 0x100000u;
+		if (target < ndrvSizeNow && ndrvSetSize(target)) {
+			ndrvShrinks++;
+			traceNote("ndrv: forced %x (crndrvmb=%u) ", ndrvSizeNow, reqMb);
+		}
+	}
 	bool ok = FunctionCast(wrapReserveNDRV, orgReserveNDRV)(that);
-	while (!ok && ndrvSizeNow > 0x400000 && !checkKernelArgument("-crnondrvshrink") && ndrvSetSize(ndrvSizeNow / 2)) {
+	while (!ok && ndrvSizeNow > 0x100000u && !checkKernelArgument("-crnondrvshrink") && ndrvSetSize(ndrvSizeNow / 2)) {
 		ndrvShrinks++;
 		ok = FunctionCast(wrapReserveNDRV, orgReserveNDRV)(that);
 		traceNote("ndrv: retry with %x = %u ", ndrvSizeNow, ok);
