@@ -5577,7 +5577,93 @@ static uint32_t vmmSpaceReadyOn, vmmSpaceReadyOff, vmmAllocOn, vmmAllocOff;
 static uint64_t vmmBaseAfter;
 static void *vmmChannelAfter;
 
+// Low-VRAM VMM pool shrink: AMDHWVMM reserves a hardcoded 68 MB (0x4400000 = 64 MB main VMPT pool + 4 MB pageoff pool)
+// inside VRAM via 6 x 0x04400000 and 3 x 0x04000000 immediates across 4 functions. On an 80 MB UMA carve-out that leaves
+// only ~5.6 MB fragmented, starving WindowServer's 5 MB HDMI scanout surface. AMDHWVMM::allocVMBlock falls back to
+// dynamic allocVMVidMemory if the pool fills, so shrinking to 16 MB (14 MB main + 2 MB pageoff; override with crvmmmb=)
+// safely reclaims 52 MB of contiguous VRAM. -crnovmmshrink disables.
+static uint8_t *vmmTotalImms[6];
+static uint8_t *vmmMainImms[3];
+static uint32_t vmmTotalHits, vmmMainHits, vmmPoolMb = 68;
+static bool vmmPoolShrunk;
+
+static void vmmScanFunc(mach_vm_address_t func, uint32_t maxBytes, uint32_t expTotal, uint32_t expMain) {
+	if (!func)
+		return;
+	auto *p = reinterpret_cast<uint8_t *>(func);
+	uint32_t th = 0, mh = 0;
+	uint8_t *tLocal[4] {}, *mLocal[4] {};
+	for (uint32_t i = 0; i + 4 <= maxBytes; i++) {
+		if (p[i] == 0x00 && p[i + 1] == 0x00 && p[i + 2] == 0x40 && p[i + 3] == 0x04) {
+			if (th < arrsize(tLocal))
+				tLocal[th] = p + i;
+			th++;
+		} else if (p[i] == 0x00 && p[i + 1] == 0x00 && p[i + 2] == 0x00 && p[i + 3] == 0x04) {
+			if (mh < arrsize(mLocal))
+				mLocal[mh] = p + i;
+			mh++;
+		}
+	}
+	if (th == expTotal && mh == expMain) {
+		for (uint32_t i = 0; i < th && vmmTotalHits < arrsize(vmmTotalImms); i++)
+			vmmTotalImms[vmmTotalHits++] = tLocal[i];
+		for (uint32_t i = 0; i < mh && vmmMainHits < arrsize(vmmMainImms); i++)
+			vmmMainImms[vmmMainHits++] = mLocal[i];
+	}
+}
+
+static void vmmFindImmediates(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size) {
+	vmmTotalHits = vmmMainHits = 0;
+	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM20setVirtualSpaceReadyEb", slide, size),
+		0x80, 1, 0);
+	patcher.clearError();
+	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM27setMemoryAllocationsEnabledEb", slide, size),
+		0x440, 3, 2);
+	patcher.clearError();
+	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM18isInVMReservedPoolEy", slide, size),
+		0x80, 1, 0);
+	patcher.clearError();
+	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM25isInPageoffVMReservedPoolEy", slide, size),
+		0x80, 1, 1);
+	patcher.clearError();
+	DBGLOG("cr", "vmm: pool immediates %u/6 total, %u/3 main", vmmTotalHits, vmmMainHits);
+}
+
+static void vmmApplyShrink() {
+	if (vmmPoolShrunk || checkKernelArgument("-crnovmmshrink"))
+		return;
+	if (vmmTotalHits != 6 || vmmMainHits != 3) {
+		traceNote("vmm: shrink skip (%u/6, %u/3) ", vmmTotalHits, vmmMainHits);
+		return;
+	}
+	uint32_t reqMb = 0;
+	bool forced = PE_parse_boot_argn("crvmmmb", &reqMb, sizeof(reqMb)) && reqMb >= 4 && reqMb <= 68;
+	if (!forced && !lowVramActive())
+		return;
+	uint32_t totalMb = forced ? reqMb : 16u;
+	if (totalMb >= 68u)
+		return;
+	uint32_t pageoffMb = totalMb >= 8u ? 2u : 1u;
+	uint32_t mainMb = totalMb - pageoffMb;
+	uint32_t totalBytes = totalMb * 0x100000u;
+	uint32_t mainBytes = mainMb * 0x100000u;
+	if (MachInfo::setKernelWriting(true, nullptr) != KERN_SUCCESS)
+		return;
+	for (uint32_t i = 0; i < 6; i++)
+		memcpy(vmmTotalImms[i], &totalBytes, sizeof(totalBytes));
+	for (uint32_t i = 0; i < 3; i++)
+		memcpy(vmmMainImms[i], &mainBytes, sizeof(mainBytes));
+	MachInfo::setKernelWriting(false, nullptr);
+	vmmPoolMb = totalMb;
+	vmmPoolShrunk = true;
+	traceNote("vmm: pool 68->%uMB (%u+%u) ", totalMb, mainMb, pageoffMb);
+	diskLogEvent("lowvram: shrunk AMDHWVMM reserved pool 68 MB -> %u MB (%u MB main + %u MB pageoff)",
+		totalMb, mainMb, pageoffMb);
+}
+
 static void wrapVmmSpaceReady(void *that, bool on) {
+	if (on)
+		vmmApplyShrink();
 	FunctionCast(wrapVmmSpaceReady, orgVmmSpaceReady)(that, on);
 	(on ? vmmSpaceReadyOn : vmmSpaceReadyOff)++;
 	vmmBaseAfter = *reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(that) + 0x48);
@@ -6058,6 +6144,7 @@ void CRDriver::patchAccelerator(KernelPatcher &patcher, size_t index, mach_vm_ad
 			patcher.clearError();
 		}
 	}
+	vmmFindImmediates(patcher, index, slide, size);
 	route("__ZN23AMDRadeonX4000_AMDHWVMM20setVirtualSpaceReadyEb", reinterpret_cast<mach_vm_address_t>(wrapVmmSpaceReady),
 		orgVmmSpaceReady, nullptr, 0, "vmm setVirtualSpaceReady");
 	route("__ZN23AMDRadeonX4000_AMDHWVMM27setMemoryAllocationsEnabledEb",
@@ -15561,9 +15648,9 @@ const char *CRDriver::composeReport(uint32_t t, const char *tree) {
 		for (uint32_t i = 0; i < vmConverted && i < arrsize(vmSamples); i++)
 			add(" %c %llx->%llx", vmSamples[i].kind, vmSamples[i].from, vmSamples[i].to);
 		add("\n");
-		add("lowvram: uma %u MB (active %u, sysmem %u), ndrv %x (%u shrinks), large %u/%u/%u (calls/rescued/fail), fallback %u unblocked %u/%u (ok/calls)\n",
+		add("lowvram: uma %u MB (active %u, sysmem %u), vmm %u MB (imms %u/%u), ndrv %x (%u shrinks), large %u/%u/%u (calls/rescued/fail), fallback %u unblocked %u/%u (ok/calls)\n",
 			umaVramMb ? umaVramMb : (probeValues[0] & 0xFFFFU), lowVramActive(), lowVramSysMemSet,
-			ndrvSizeNow, ndrvShrinks, lowVramLargeCalls, lowVramLargeRescued, lowVramLargeFailed,
+			vmmPoolMb, vmmTotalHits, vmmMainHits, ndrvSizeNow, ndrvShrinks, lowVramLargeCalls, lowVramLargeRescued, lowVramLargeFailed,
 			lowVramFallbackUnblocked, lowVramFallbackOk, lowVramFallbackCalls);
 	}
 	if (gpuMmio) {
