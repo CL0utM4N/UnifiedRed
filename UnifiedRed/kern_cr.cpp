@@ -5615,17 +5615,18 @@ static void vmmScanFunc(mach_vm_address_t func, uint32_t maxBytes, uint32_t expT
 static void vmmFindImmediates(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size) {
 	vmmTotalHits = vmmMainHits = 0;
 	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM20setVirtualSpaceReadyEb", slide, size),
-		0x80, 1, 0);
+		0x58, 1, 0);
 	patcher.clearError();
 	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM27setMemoryAllocationsEnabledEb", slide, size),
-		0x440, 3, 2);
+		0x3f8, 3, 2);
 	patcher.clearError();
 	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM18isInVMReservedPoolEy", slide, size),
-		0x80, 1, 0);
+		0x68, 1, 0);
 	patcher.clearError();
 	vmmScanFunc(patcher.solveSymbol(index, "__ZN23AMDRadeonX4000_AMDHWVMM25isInPageoffVMReservedPoolEy", slide, size),
-		0x80, 1, 1);
+		0x70, 1, 1);
 	patcher.clearError();
+	traceNote("vmm: imms %u/6 %u/3 ", vmmTotalHits, vmmMainHits);
 	DBGLOG("cr", "vmm: pool immediates %u/6 total, %u/3 main", vmmTotalHits, vmmMainHits);
 }
 
@@ -5671,6 +5672,8 @@ static void wrapVmmSpaceReady(void *that, bool on) {
 }
 
 static void wrapVmmAllocEnabled(void *that, bool on) {
+	if (on)
+		vmmApplyShrink();
 	FunctionCast(wrapVmmAllocEnabled, orgVmmAllocEnabled)(that, on);
 	(on ? vmmAllocOn : vmmAllocOff)++;
 	vmmChannelAfter = *reinterpret_cast<void **>(static_cast<uint8_t *>(that) + 0x28);
@@ -5823,6 +5826,7 @@ static void wrapHwMemSetVirtualSpace(void *that, IOMemoryDescriptor *desc) {
 	hwMemSetVSCalls++;
 	hwMemSetVSLength = desc ? desc->getLength() : 0;
 	traceNote("mem.setVirtualSpace(%llx) ", hwMemSetVSLength);
+	vmmApplyShrink();
 	FunctionCast(wrapHwMemSetVirtualSpace, orgHwMemSetVirtualSpace)(that, desc);
 }
 
