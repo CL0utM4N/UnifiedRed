@@ -786,6 +786,19 @@ static void dcAuxCalibrate() {
 		IODelay(10);
 }
 static uint32_t probeValues[4];       // CONFIG_MEMSIZE, MC_VM_FB_LOCATION, MC_VM_FB_OFFSET, GRBM_STATUS at the mapping
+static uint32_t umaVramMb;
+static bool lowVramSysMemSet;
+static uint32_t lowVramLargeCalls, lowVramLargeRescued, lowVramLargeFailed;
+static uint32_t lowVramFallbackUnblocked, lowVramFallbackCalls, lowVramFallbackOk;
+
+static bool lowVramActive() {
+	if (checkKernelArgument("-crnolowvram"))
+		return false;
+	if (checkKernelArgument("-crlowvram"))
+		return true;
+	uint32_t mb = umaVramMb ? umaVramMb : (probeValues[0] & 0xFFFFU);
+	return mb > 0 && mb <= 256;
+}
 static uint64_t probeMs, probePhys;
 static uint32_t mmioMapMethod, mmioMapFailures;  // 1 IOKit, 2 BAR5 from config space; failed attempts
 // crsmustep=N: stop the SMU load (smuLoadFirmware) after step N and have the watcher panic with the report. nvram74:
@@ -5265,6 +5278,20 @@ namespace {
 			gcn2MmSlots(a, mmSaved, true);
 		if (!strcmp(stages[N].name, "initializeProjectDependentResources"))
 			controllerReady = true;
+		if (!strcmp(stages[N].name, "accel.populateAccelConfig") && b && lowVramActive() &&
+			!checkKernelArgument("-crnosysmem")) {
+			auto *flags = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(b) + 0x8);
+			uint32_t before = *flags;
+			if ((before & 0x40100U) == 0x40100U) {
+				*flags = before | 0x00200000U;
+				lowVramSysMemSet = true;
+				traceNote("lowvram: cfg %x->%x ", before, *flags);
+				diskLogEvent("lowvram: UMA %u MB -> IOAccelConfig::flags 0x%x -> 0x%x (sysmem bit 21)",
+					umaVramMb ? umaVramMb : (probeValues[0] & 0xFFFFU), before, *flags);
+			} else {
+				traceNote("lowvram: cfg nomatch(%x) ", before);
+			}
+		}
 		// Apple's UVD firmware is in place now, before AMDUVDHWEngine::start sets the cache windows and releases the VCPU.
 		if (ret && !strcmp(stages[N].name, "uvd.loadFW"))
 			uvdSwapFirmware(a);
@@ -5590,6 +5617,8 @@ static bool wrapPowerUpHW(void *that) {
 // setMemoryAllocationsEnabled(true) and the VM manager never gets its sDMA channel. On failure Apple's function frees
 // what it reserved, so retry with the immediate halved (down to 4 MB) until it fits. Machines where 160 MB fits
 // (every 512 MB Stoney so far) never see a retry. -crnondrvshrink keeps Apple's size.
+static mach_vm_address_t orgAllocateLargeBlocks, fnAllocNonContig;
+static mach_vm_address_t orgResourceInitialize, orgResourceFallback;
 static uint8_t *ndrvSizeImm;  // the immediate inside reserveNDRVSpace, found at load
 static uint32_t ndrvSizeNow = 0xA000000, ndrvShrinks;
 
@@ -5619,11 +5648,21 @@ static bool ndrvSetSize(uint32_t size) {
 
 static bool wrapReserveNDRV(void *that) {
 	uint32_t reqMb = 0;
-	if (!checkKernelArgument("-crnondrvshrink") && PE_parse_boot_argn("crndrvmb", &reqMb, sizeof(reqMb)) && reqMb >= 1 && reqMb <= 160) {
-		uint32_t target = reqMb * 0x100000u;
-		if (target < ndrvSizeNow && ndrvSetSize(target)) {
-			ndrvShrinks++;
-			traceNote("ndrv: forced %x (crndrvmb=%u) ", ndrvSizeNow, reqMb);
+	if (!checkKernelArgument("-crnondrvshrink")) {
+		if (PE_parse_boot_argn("crndrvmb", &reqMb, sizeof(reqMb)) && reqMb >= 1 && reqMb <= 160) {
+			uint32_t target = reqMb * 0x100000u;
+			if (target < ndrvSizeNow && ndrvSetSize(target)) {
+				ndrvShrinks++;
+				traceNote("ndrv: forced %x (crndrvmb=%u) ", ndrvSizeNow, reqMb);
+			}
+		} else if (lowVramActive()) {
+			// On <= 256 MB carve-outs (e.g. 80 MB HP Stoney), Apple's halving loop can succeed at 40 MB and leave
+			// almost no VRAM for WindowServer/VMPTs. Start at 4 MB directly unless crndrvmb= overrides it.
+			uint32_t target = 4u * 0x100000u;
+			if (target < ndrvSizeNow && ndrvSetSize(target)) {
+				ndrvShrinks++;
+				traceNote("ndrv: auto-lowvram %x ", ndrvSizeNow);
+			}
 		}
 	}
 	bool ok = FunctionCast(wrapReserveNDRV, orgReserveNDRV)(that);
@@ -5636,6 +5675,61 @@ static bool wrapReserveNDRV(void *that) {
 	if (ok)
 		reserveNDRVOk++;
 	traceNote("accel.reserveNDRVSpace=%u (size %x) ", ok, ndrvSizeNow);
+	return ok;
+}
+
+// Low-VRAM allocator rescue: on small UMA carve-outs, AMDHWMemory::allocateLargeBlocks skips aperture VRAM when
+// forceNonAperture is set and its allocateNonContiguous retries hardcode type=1 (invisible/upper VRAM). Allow
+// aperture VRAM and retry non-contiguous 4 KB chunks in aperture (type=0) before failing. -crnolargefix disables.
+static bool wrapAllocateLargeBlocks(void *that, void *elem, uint64_t size, uint64_t align, uint64_t minChunk,
+	uint32_t originator, uint32_t opType, bool forceNonAperture) {
+	bool active = lowVramActive() && !checkKernelArgument("-crnolargefix");
+	if (active) {
+		__atomic_fetch_add(&lowVramLargeCalls, 1, __ATOMIC_RELAXED);
+		forceNonAperture = false;
+	}
+	bool ok = FunctionCast(wrapAllocateLargeBlocks, orgAllocateLargeBlocks)(that, elem, size, align, minChunk,
+		originator, opType, forceNonAperture);
+	if (!ok && active && fnAllocNonContig) {
+		using NonContigFn = bool (*)(void *, void *, uint64_t, uint64_t, uint32_t, bool, bool, uint64_t, uint32_t, uint32_t);
+		uint64_t chunk = (minChunk && minChunk < 0x1000ULL) ? minChunk : 0x1000ULL;
+		ok = reinterpret_cast<NonContigFn>(fnAllocNonContig)(that, elem, size, align, 0 /*aperture*/, false, false,
+			chunk, originator, opType);
+		if (ok) {
+			uint32_t n = __atomic_add_fetch(&lowVramLargeRescued, 1, __ATOMIC_RELAXED);
+			if (n <= 8)
+				diskLogEvent("lowvram: allocateLargeBlocks rescued size=0x%llx align=0x%llx via aperture 4K (#%u)",
+					size, align, n);
+		} else {
+			uint32_t n = __atomic_add_fetch(&lowVramLargeFailed, 1, __ATOMIC_RELAXED);
+			if (n <= 8)
+				diskLogEvent("lowvram: allocateLargeBlocks failed size=0x%llx align=0x%llx (#%u)", size, align, n);
+		}
+	}
+	return ok;
+}
+
+// Low-VRAM system-memory fallback: IOAccelNewResourceArgs::flags (+0x24) bit 7 (0x80) clears IOAccelResource2+0xe bit 0
+// and blocks IOAccelResource2::prepare() from calling AMDAccelResource::fallback() -> IOAccelSysMemory when VRAM fills.
+// Clearing bit 7 on client resources lets allocations spill safely into system RAM via GART. -crnofallback disables.
+static bool wrapResourceInitialize(void *that, void *args, uint64_t argsSize) {
+	if (args && argsSize >= 0x28 && lowVramActive() && !checkKernelArgument("-crnofallback")) {
+		auto *flags = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(args) + 0x24);
+		if (*flags & 0x80U) {
+			*flags &= ~0x80U;
+			__atomic_fetch_add(&lowVramFallbackUnblocked, 1, __ATOMIC_RELAXED);
+		}
+	}
+	return FunctionCast(wrapResourceInitialize, orgResourceInitialize)(that, args, argsSize);
+}
+
+static bool wrapResourceFallback(void *that) {
+	uint32_t calls = __atomic_add_fetch(&lowVramFallbackCalls, 1, __ATOMIC_RELAXED);
+	bool ok = FunctionCast(wrapResourceFallback, orgResourceFallback)(that);
+	if (ok)
+		__atomic_fetch_add(&lowVramFallbackOk, 1, __ATOMIC_RELAXED);
+	if (calls <= 8)
+		diskLogEvent("lowvram: AMDAccelResource::fallback #%u -> %u", calls, ok);
 	return ok;
 }
 
@@ -5979,6 +6073,21 @@ void CRDriver::patchAccelerator(KernelPatcher &patcher, size_t index, mach_vm_ad
 	route("__ZN26AMDRadeonX4000_AMDHWMemory15setVirtualSpaceEP18IOMemoryDescriptor",
 		reinterpret_cast<mach_vm_address_t>(wrapHwMemSetVirtualSpace), orgHwMemSetVirtualSpace, nullptr, 0,
 		"hwmemory setVirtualSpace");
+	if (!checkKernelArgument("-crnolowvram")) {
+		fnAllocNonContig = patcher.solveSymbol(index,
+			"__ZN26AMDRadeonX4000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyy28_eAMD_MEMORY_ALLOCATION_TYPEbby15_eOP_ORIGINATOR9_eOP_TYPE",
+			slide, size);
+		patcher.clearError();
+		route("__ZN26AMDRadeonX4000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
+			reinterpret_cast<mach_vm_address_t>(wrapAllocateLargeBlocks), orgAllocateLargeBlocks, nullptr, 0,
+			"hwmemory allocateLargeBlocks");
+		route("__ZN31AMDRadeonX4000_AMDAccelResource10initializeEP22IOAccelNewResourceArgsy",
+			reinterpret_cast<mach_vm_address_t>(wrapResourceInitialize), orgResourceInitialize, nullptr, 0,
+			"resource initialize");
+		route("__ZN31AMDRadeonX4000_AMDAccelResource8fallbackEv",
+			reinterpret_cast<mach_vm_address_t>(wrapResourceFallback), orgResourceFallback, nullptr, 0,
+			"resource fallback");
+	}
 	if (getKernelVersion() == KernelVersion::Ventura)  // the +0x380 read is checked on 13.7.7 only
 		route("__ZN26AMDRadeonX4000_AMDHardware20setVirtualSpaceReadyEb",
 			reinterpret_cast<mach_vm_address_t>(wrapHwSpaceReady), orgHwSpaceReady, nullptr, 0,
@@ -10854,6 +10963,7 @@ void CRDriver::probeMMIO() {
 	SYSLOG("cr", "GRBM_STATUS 0x%08X GB_ADDR_CONFIG 0x%08X CC_GC_SHADER_ARRAY_CONFIG 0x%08X CC_RB_BACKEND_DISABLE 0x%08X",
 		grbmStatus, gbAddrConfig, shaderArrayConfig, rbBackendDisable);
 
+	umaVramMb = memSize;
 	iGPU->setProperty("UnifiedRed,vram-mb", memSize, 32);
 	iGPU->setProperty("UnifiedRed,carveout-phys", carveoutPhys, 64);
 	iGPU->setProperty("UnifiedRed,gb-addr-config", gbAddrConfig, 32);
@@ -15451,6 +15561,10 @@ const char *CRDriver::composeReport(uint32_t t, const char *tree) {
 		for (uint32_t i = 0; i < vmConverted && i < arrsize(vmSamples); i++)
 			add(" %c %llx->%llx", vmSamples[i].kind, vmSamples[i].from, vmSamples[i].to);
 		add("\n");
+		add("lowvram: uma %u MB (active %u, sysmem %u), ndrv %x (%u shrinks), large %u/%u/%u (calls/rescued/fail), fallback %u unblocked %u/%u (ok/calls)\n",
+			umaVramMb ? umaVramMb : (probeValues[0] & 0xFFFFU), lowVramActive(), lowVramSysMemSet,
+			ndrvSizeNow, ndrvShrinks, lowVramLargeCalls, lowVramLargeRescued, lowVramLargeFailed,
+			lowVramFallbackUnblocked, lowVramFallbackOk, lowVramFallbackCalls);
 	}
 	if (gpuMmio) {
 		// Interrupt path, end to end (spoof boot 35: picture right, beach ball frozen, handler never called). Display
